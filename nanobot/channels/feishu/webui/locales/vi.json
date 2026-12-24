@@ -63,6 +63,9 @@
           "false": "Tắt"
         }
       },
+      "compactProgress": {
+        "label": "Thu gọn tiến trình"
+      },
       "streaming": {
         "label": "Truyền phát",
         "choices": {

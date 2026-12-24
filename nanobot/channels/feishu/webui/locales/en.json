@@ -63,6 +63,9 @@
           "false": "Off"
         }
       },
+      "compactProgress": {
+        "label": "Compact progress"
+      },
       "streaming": {
         "label": "Streaming",
         "choices": {

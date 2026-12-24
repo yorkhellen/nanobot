@@ -56,6 +56,7 @@ If QR login is unavailable, create a Feishu/Lark app manually and merge this sha
       "appSecret": "xxx",
       "groupPolicy": "mention",
       "streaming": true,
+      "compactProgress": false,
       "domain": "feishu"
     }
   }
@@ -65,6 +66,8 @@ If QR login is unavailable, create a Feishu/Lark app manually and merge this sha
 Omitting `allowFrom` enables pairing-only mode. A new user should DM the bot, get a pairing code, and be approved before using the bot normally.
 
 For manual apps, enable the Bot capability, receive-message events, and Long Connection mode. If your app cannot get the `cardkit:card:write` permission, set `"streaming": false`.
+
+With streaming enabled, turn on **Compact progress** in the channel settings or set `"compactProgress": true` to show recent steps in a collapsed panel. Open it to read the progress; the answer streams underneath. This is off by default.
 
 </details>
 

@@ -63,6 +63,9 @@
           "false": "Выкл."
         }
       },
+      "compactProgress": {
+        "label": "Сворачивать ход работы"
+      },
       "streaming": {
         "label": "Потоковая генерация",
         "choices": {

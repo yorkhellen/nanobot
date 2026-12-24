@@ -63,6 +63,9 @@
           "false": "Apagado"
         }
       },
+      "compactProgress": {
+        "label": "Progreso compacto"
+      },
       "streaming": {
         "label": "Transmisión",
         "choices": {

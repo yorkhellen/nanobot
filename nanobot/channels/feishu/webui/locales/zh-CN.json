@@ -64,6 +64,9 @@
           "false": "关闭"
         }
       },
+      "compactProgress": {
+        "label": "折叠进度"
+      },
       "streaming": {
         "label": "流式输出",
         "choices": {

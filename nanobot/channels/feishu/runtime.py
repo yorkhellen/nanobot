@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from html import escape as escape_html
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -26,8 +27,9 @@ from rich.text import Text
 
 from nanobot.bus.delivery import ChannelNotReadyError, DeliveryRejectedError
 from nanobot.bus.events import OutboundMessage
-from nanobot.bus.outbound_events import CommandResultEvent, ProgressEvent
+from nanobot.bus.outbound_events import CommandResultEvent, ProgressEvent, TurnEndEvent
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import TurnCompleted
 from nanobot.channels.base import BaseChannel
 from nanobot.channels.contracts import ChannelInstanceSpec
 from nanobot.channels.feishu.config import FeishuConfig, feishu_default_config
@@ -889,6 +891,9 @@ def _qr_register_inner(
 _STREAM_ELEMENT_ID = "streaming_md"
 _PROGRESS_PANEL_ID = "progress_panel"
 _PROGRESS_TEXT_ID = "progress_text"
+_MAX_PROGRESS_ROWS = 16
+_MAX_PROGRESS_ROW_BYTES = 384
+_COMPACT_IDLE_SECONDS = 3600
 _NEW_SESSION_DIVIDER_CONTENT = json.dumps({
     "type": "divider",
     "params": {"divider_text": {"text": "New session started."}},
@@ -896,7 +901,7 @@ _NEW_SESSION_DIVIDER_CONTENT = json.dumps({
 
 
 def _muted_progress_text(text: str) -> str:
-    return f"<font color=grey>{text}</font>"
+    return f"<font color=grey>{escape_html(text, quote=False)}</font>"
 
 
 def _progress_panel(title: str, elements: list[dict[str, Any]]) -> dict[str, Any]:
@@ -912,8 +917,10 @@ def _progress_panel(title: str, elements: list[dict[str, Any]]) -> dict[str, Any
     }
 
 
-def _stream_card_body(progress_panel: dict[str, Any] | None = None) -> dict[str, Any]:
-    answer = {"tag": "markdown", "content": "", "element_id": _STREAM_ELEMENT_ID}
+def _stream_card_body(
+    progress_panel: dict[str, Any] | None = None, text: str = "",
+) -> dict[str, Any]:
+    answer = {"tag": "markdown", "content": text, "element_id": _STREAM_ELEMENT_ID}
     if progress_panel is None:
         return {"elements": [answer]}
     return {
@@ -930,42 +937,78 @@ class _FeishuStreamBuf:
     sequence: int = 0
     last_edit: float = 0.0
     progress_started: float | None = None
-    progress: list[str] = field(default_factory=list)
+    progress: list[tuple[str, int]] = field(default_factory=list)
+    progress_revision: int = 0
+    omitted: int = 0
     progress_layout: bool = False
     progress_title: str = ""
     progress_sent: int = 0
     tool_activity: bool = False
+    english: bool = False
+    compact_chat_id: str = ""
+    last_activity: float = 0.0
 
     def add_progress(self, content: str) -> None:
         if self.progress_started is None:
             self.progress_started = time.monotonic()
-        self.progress.append(content)
+        size = cutoff = 0
+        prefix_limit = _MAX_PROGRESS_ROW_BYTES - len("…".encode())
+        for index, char in enumerate(content):
+            size += len(escape_html(char, quote=False).encode("utf-8"))
+            if size <= prefix_limit:
+                cutoff = index + 1
+            if size > _MAX_PROGRESS_ROW_BYTES:
+                content = content[:cutoff] + "…"
+                break
+        if size <= _MAX_PROGRESS_ROW_BYTES and self.progress and self.progress[-1][0] == content:
+            self.progress[-1] = (content, self.progress[-1][1] + 1)
+        else:
+            if len(self.progress) == _MAX_PROGRESS_ROWS:
+                self.omitted += self.progress.pop(0)[1]
+            self.progress.append((content, 1))
+        self.progress_revision += 1
         self.tool_activity = True
 
-    def elapsed(self) -> str:
-        seconds = max(0, int(time.monotonic() - self.progress_started)) if self.progress_started is not None else 0
+    def title(self) -> str:
+        seconds = int(time.monotonic() - self.progress_started) if self.progress_started else 0
         minutes, seconds = divmod(seconds, 60)
-        return f"{minutes} 分 {seconds} 秒" if minutes else f"{seconds} 秒"
+        if self.english:
+            elapsed = f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
+            return f"Working ({elapsed})" if self.tool_activity else f"Took {elapsed}"
+        elapsed = f"{minutes} 分 {seconds} 秒" if minutes else f"{seconds} 秒"
+        return f"已处理 {elapsed}" if self.tool_activity else f"用时 {elapsed}"
 
-    def live_text(self) -> str:
+    def live_text(self, answer: str | None = None) -> str:
+        if answer is None:
+            answer = self.text
         if not self.progress:
-            return self.text
-        elapsed = f"已处理 {self.elapsed()}" if self.tool_activity else f"用时 {self.elapsed()}"
-        activity = f"{_muted_progress_text(elapsed)}  \n{self.progress_text()}"
-        return f"{activity}\n\n<hr>\n\n{self.text}" if self.text else activity
+            return answer
+        activity = f"{_muted_progress_text(self.title())}  \n{self.progress_text()}"
+        return f"{activity}\n\n---\n\n{answer}" if answer.strip() else activity
 
     def progress_text(self) -> str:
-        return "  \n".join(_muted_progress_text(content) for content in self.progress)
+        rows: list[str] = []
+        if self.omitted:
+            rows.append(
+                f"{self.omitted} earlier steps omitted" if self.english else f"已省略 {self.omitted} 条"
+            )
+        rows.extend(text if count == 1 else f"{text} × {count}" for text, count in self.progress)
+        return "  \n".join(_muted_progress_text(row) for row in rows)
 
-    def answer_text(self) -> str:
-        return re.sub(r"\A(?:[ \t]*\r?\n)+", "", self.text) if self.text.strip() else ""
+    def answer_text(self, *, placeholder: bool = False) -> str:
+        if self.text.strip():
+            return re.sub(r"\A(?:[ \t]*\r?\n)+", "", self.text)
+        if placeholder:
+            return "No answer to display." if self.english else "本轮没有可显示的答复。"
+        return ""
 
-    def panel(self) -> dict[str, Any]:
+    def panel(self, *, finished: bool = False) -> dict[str, Any]:
         detail = {
             "tag": "markdown", "element_id": _PROGRESS_TEXT_ID, "text_size": "notation",
-            "margin": "0 0 0 16px", "content": "",
+            "margin": "0 0 0 16px", "content": self.progress_text() if finished else "",
         }
-        return {**_progress_panel("处理中", [detail]), "element_id": _PROGRESS_PANEL_ID}
+        title = self.title() if finished else ("Working" if self.english else "处理中")
+        return {**_progress_panel(title, [detail]), "element_id": _PROGRESS_PANEL_ID}
 
 
 class FeishuChannel(BaseChannel):
@@ -1127,25 +1170,52 @@ class FeishuChannel(BaseChannel):
             log_level=lark.LogLevel.INFO,
         )
 
-        await self._ws_runner.start_client(self.name, self._ws_client)
+        unsubscribe = self.bus.subscribe(self._turn_completed, TurnCompleted)
+        try:
+            await self._ws_runner.start_client(self.name, self._ws_client)
+            self._bot_open_id = await asyncio.to_thread(self._fetch_bot_open_id)
+            if self._bot_open_id:
+                self.logger.info("bot open_id: {}", self._bot_open_id)
+            else:
+                self.logger.warning("Could not fetch bot open_id; @mention matching may be inaccurate")
+            self.logger.info("bot started with WebSocket long connection")
+            next_sweep = time.monotonic() + 60
+            while self._running:
+                await asyncio.sleep(1)
+                if self.config.compact_progress and time.monotonic() >= next_sweep:
+                    await self._expire_idle_streams()
+                    next_sweep = time.monotonic() + 60
+        finally:
+            unsubscribe()
 
-        self._bot_open_id = await asyncio.get_running_loop().run_in_executor(
-            None, self._fetch_bot_open_id
-        )
-        if self._bot_open_id:
-            self.logger.info("bot open_id: {}", self._bot_open_id)
-        else:
-            self.logger.warning("Could not fetch bot open_id; @mention matching may be inaccurate")
+    async def _turn_completed(self, event: TurnCompleted) -> None:
+        ctx = event.context
+        if (
+            self.config.compact_progress and self.supports_streaming
+            and ctx.channel == self.name and ctx.metadata.get("message_id")
+        ):
+            await self.bus.publish_event(
+                TurnEndEvent(outcome=event.outcome), channel=self.name,
+                chat_id=ctx.chat_id, metadata=ctx.metadata,
+            )
 
-        self.logger.info("bot started with WebSocket long connection")
-        self.logger.info("No public IP required - using WebSocket to receive events")
-
-        while self._running:
-            await asyncio.sleep(1)
+    async def _expire_idle_streams(self) -> None:
+        cutoff = time.monotonic() - _COMPACT_IDLE_SECONDS
+        for key, buf in tuple(self._stream_bufs.items()):
+            if buf.compact_chat_id and buf.last_activity <= cutoff:
+                await self.bus.publish_event(
+                    TurnEndEvent(), channel=self.name, chat_id=buf.compact_chat_id,
+                    metadata={"message_id": key, "_feishu_idle_at": buf.last_activity},
+                )
 
     async def stop(self) -> None:
         self._running = False
         await self._ws_runner.stop_client(self.name)
+        for key, buf in tuple(self._stream_bufs.items()):
+            if buf.compact_chat_id:
+                self._stream_bufs.pop(key, None)
+                if buf.card_id:
+                    await asyncio.to_thread(self._finish_card_sync, buf, True)
         self.logger.info("bot stopped")
 
     def _fetch_bot_open_id(self) -> str | None:
@@ -1319,6 +1389,12 @@ class FeishuChannel(BaseChannel):
 
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._remove_reaction_sync, message_id, reaction_id)
+
+    async def _finish_reactions(self, message_id: str) -> None:
+        if reaction_id := self._reaction_ids.pop(message_id, None):
+            await self._remove_reaction(message_id, reaction_id)
+        if self.config.done_emoji:
+            await self._add_reaction(message_id, self.config.done_emoji)
 
     def _on_background_task_done(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.discard(task)
@@ -2122,29 +2198,35 @@ class FeishuChannel(BaseChannel):
         sequence += 1
         return self._stream_update_text_sync(card_id, content, sequence, element_id), sequence
 
-    def _install_progress_layout_sync(self, buf: _FeishuStreamBuf) -> bool:
+    def _replace_stream_card_sync(
+        self, buf: _FeishuStreamBuf, *, finished: bool = False, text: str = "",
+    ) -> bool:
         from lark_oapi.api.cardkit.v1 import Card, UpdateCardRequest, UpdateCardRequestBody
 
+        assert buf.card_id is not None
         card_json = {
             "schema": "2.0",
-            "config": {"wide_screen_mode": True, "update_multi": True, "streaming_mode": True},
-            "body": _stream_card_body(buf.panel()),
+            "config": {
+                "wide_screen_mode": True, "update_multi": True, "streaming_mode": not finished,
+            },
+            "body": _stream_card_body(buf.panel(finished=finished) if buf.progress else None, text),
         }
         buf.sequence += 1
-        request = UpdateCardRequest.builder().card_id(buf.card_id).request_body(
-            UpdateCardRequestBody.builder()
-            .card(Card.builder().type("card_json").data(json.dumps(card_json, ensure_ascii=False)).build())
-            .sequence(buf.sequence)
-            .uuid(str(uuid.uuid4()))
-            .build()
-        ).build()
         try:
+            card = Card.builder().type("card_json").data(json.dumps(card_json, ensure_ascii=False))
+            request = UpdateCardRequest.builder().card_id(buf.card_id).request_body(
+                UpdateCardRequestBody.builder().card(card.build())
+                .sequence(buf.sequence).uuid(str(uuid.uuid4())).build()
+            ).build()
             response = self._client.cardkit.v1.card.update(request)
             if response.success():
                 return True
-            self.logger.warning("Failed to add Feishu progress panel: code={}, msg={}", response.code, response.msg)
+            self.logger.warning(
+                "Failed to replace Feishu card {}: code={}, msg={}", buf.card_id,
+                response.code, response.msg,
+            )
         except Exception as exc:
-            self.logger.warning("Failed to add Feishu progress panel: {}", exc)
+            self.logger.warning("Failed to replace Feishu card: {}", exc)
         return False
 
     def _update_progress_title_sync(self, buf: _FeishuStreamBuf, title: str) -> None:
@@ -2152,16 +2234,19 @@ class FeishuChannel(BaseChannel):
 
         if title == buf.progress_title:
             return
+        assert buf.card_id is not None
         buf.sequence += 1
         header = _progress_panel(title, [])["header"]
-        request = PatchCardElementRequest.builder().card_id(buf.card_id).element_id(_PROGRESS_PANEL_ID).request_body(
-            PatchCardElementRequestBody.builder()
-            .partial_element(json.dumps({"header": header}, ensure_ascii=False))
-            .sequence(buf.sequence)
-            .uuid(str(uuid.uuid4()))
-            .build()
-        ).build()
         try:
+            body = (
+                PatchCardElementRequestBody.builder()
+                .partial_element(json.dumps({"header": header}, ensure_ascii=False))
+                .sequence(buf.sequence).uuid(str(uuid.uuid4())).build()
+            )
+            request = (
+                PatchCardElementRequest.builder().card_id(buf.card_id).element_id(_PROGRESS_PANEL_ID)
+                .request_body(body).build()
+            )
             response = self._client.cardkit.v1.card_element.patch(request)
             if response.success():
                 buf.progress_title = title
@@ -2170,14 +2255,45 @@ class FeishuChannel(BaseChannel):
         except Exception as exc:
             self.logger.warning("Failed to update Feishu progress title: {}", exc)
 
-    def _update_progress_sync(self, buf: _FeishuStreamBuf) -> bool:
-        ok, buf.sequence = self._stream_update_text_with_reopen_sync(
-            buf.card_id, buf.progress_text(), buf.sequence + 1, _PROGRESS_TEXT_ID,
-        )
-        if ok:
-            buf.progress_sent = len(buf.progress)
-        self._update_progress_title_sync(buf, f"已处理 {buf.elapsed()}")
-        return ok
+    def _update_progress_sync(self, buf: _FeishuStreamBuf) -> None:
+        assert buf.card_id is not None
+        if buf.progress_sent != buf.progress_revision:
+            ok, buf.sequence = self._stream_update_text_with_reopen_sync(
+                buf.card_id, buf.progress_text(), buf.sequence + 1, _PROGRESS_TEXT_ID,
+            )
+            if ok:
+                buf.progress_sent = buf.progress_revision
+        self._update_progress_title_sync(buf, buf.title())
+
+    def _finish_card_sync(self, buf: _FeishuStreamBuf, quiet_if_empty: bool) -> bool:
+        assert buf.card_id is not None
+        buf.tool_activity = False
+        if buf.progress and not buf.progress_layout:
+            buf.progress_layout = self._replace_stream_card_sync(buf)
+        if buf.progress_layout:
+            self._update_progress_sync(buf)
+        answer = buf.answer_text(placeholder=not quiet_if_empty)
+        content = answer if buf.progress_layout else buf.live_text(answer)
+        delivered = True
+        if content:
+            delivered, buf.sequence = self._stream_update_text_with_reopen_sync(
+                buf.card_id, content, buf.sequence + 1,
+            )
+        buf.sequence += 1
+        closed = self._close_streaming_mode_sync(buf.card_id, buf.sequence)
+        if not closed and delivered:
+            buf.sequence += 1
+            closed = self._close_streaming_mode_sync(buf.card_id, buf.sequence)
+        if closed and delivered:
+            return True
+        if buf.compact_chat_id and self._replace_stream_card_sync(buf, finished=True, text=answer):
+            return True
+        if not closed:
+            self.logger.warning(
+                "Feishu card {} could not be finalized; final content delivered={}",
+                buf.card_id, delivered,
+            )
+        return delivered
 
     async def send_delta(
         self,
@@ -2213,64 +2329,26 @@ class FeishuChannel(BaseChannel):
                 return
             stream_end = False
         if stream_end:
-            message_id = meta.get("message_id")
-            if message_id and not resuming:
-                reaction_id = self._reaction_ids.pop(message_id, None)
-                if reaction_id:
-                    await self._remove_reaction(message_id, reaction_id)
-                if self.config.done_emoji:
-                    await self._add_reaction(message_id, self.config.done_emoji)
-
-            buf = self._stream_bufs.pop(stream_key, None)
+            buf = self._stream_bufs.get(stream_key)
+            if compact and buf and buf.progress and not (buf.text or delta):
+                return
+            if (message_id := meta.get("message_id")) and not resuming:
+                await self._finish_reactions(message_id)
+            self._stream_bufs.pop(stream_key, None)
             if compact and buf and delta:
                 buf.text += delta
             if not buf or (not buf.text and not buf.card_id):
                 return
             buf.tool_activity = False
             if buf.card_id:
-                if buf.progress_layout:
-                    if buf.progress_sent != len(buf.progress):
-                        await loop.run_in_executor(None, self._update_progress_sync, buf)
-                    await loop.run_in_executor(None, self._update_progress_title_sync, buf, f"用时 {buf.elapsed()}")
-                buf.sequence += 1
-                ok, buf.sequence = await loop.run_in_executor(
-                    None,
-                    self._stream_update_text_with_reopen_sync,
-                    buf.card_id,
-                    (buf.answer_text() if buf.progress_layout else buf.live_text())
-                    if buf.text else "本轮没有可显示的答复。",
-                    buf.sequence,
-                )
-                if ok:
-                    buf.sequence += 1
-                    closed = await loop.run_in_executor(
-                        None,
-                        self._close_streaming_mode_sync,
-                        buf.card_id,
-                        buf.sequence,
-                    )
-                    if not closed:
-                        buf.sequence += 1
-                        closed = await loop.run_in_executor(
-                            None,
-                            self._close_streaming_mode_sync,
-                            buf.card_id,
-                            buf.sequence,
-                        )
+                if await asyncio.to_thread(self._finish_card_sync, buf, False):
                     return
-                buf.sequence += 1
-                await loop.run_in_executor(
-                    None,
-                    self._close_streaming_mode_sync,
-                    buf.card_id,
-                    buf.sequence,
-                )
                 self.logger.warning(
                     "Streaming card {} final update failed, falling back to regular card",
                     buf.card_id,
                 )
             for chunk in self._split_elements_by_table_limit(
-                self._build_card_elements(buf.live_text())
+                self._build_card_elements(buf.live_text(buf.answer_text(placeholder=True)))
             ):
                 card = json.dumps(
                     {"config": {"wide_screen_mode": True}, "elements": chunk},
@@ -2297,6 +2375,10 @@ class FeishuChannel(BaseChannel):
         if buf is None:
             buf = _FeishuStreamBuf()
             self._stream_bufs[stream_key] = buf
+        if compact:
+            buf.compact_chat_id = chat_id
+            buf.last_activity = time.monotonic()
+            buf.english = self.config.domain == "lark"
         buf.text += delta
         starting_answer = bool(delta.strip() and buf.tool_activity)
         if starting_answer:
@@ -2329,11 +2411,7 @@ class FeishuChannel(BaseChannel):
                 ok, sequence = await loop.run_in_executor(
                     None, self._stream_update_text_with_reopen_sync, card_id, content, 1
                 )
-                if ok:
-                    buf.card_id = card_id
-                    buf.sequence = sequence
-                    buf.last_edit = now
-                elif compact:
+                if ok or compact:
                     buf.card_id = card_id
                     buf.sequence = sequence
                     buf.last_edit = now
@@ -2343,9 +2421,9 @@ class FeishuChannel(BaseChannel):
                     )
         elif starting_answer or (now - buf.last_edit) >= self._STREAM_EDIT_INTERVAL:
             if buf.progress and not buf.progress_layout:
-                buf.progress_layout = await loop.run_in_executor(None, self._install_progress_layout_sync, buf)
+                buf.progress_layout = await asyncio.to_thread(self._replace_stream_card_sync, buf)
             if buf.progress_layout:
-                if buf.progress_sent != len(buf.progress):
+                if starting_answer or buf.progress_sent != buf.progress_revision:
                     await loop.run_in_executor(None, self._update_progress_sync, buf)
                 if not delta or not buf.text.strip():
                     buf.last_edit = now
@@ -2384,24 +2462,38 @@ class FeishuChannel(BaseChannel):
 
             progress_event = msg.event if isinstance(msg.event, ProgressEvent) else None
 
-            if self.config.compact_progress and self.supports_streaming and msg.metadata.get("message_id"):
+            if isinstance(msg.event, TurnEndEvent):
+                key = self._stream_key(msg.chat_id, msg.metadata)
+                buf = self._stream_bufs.get(key)
+                idle_at = msg.metadata.get("_feishu_idle_at")
+                if buf and buf.compact_chat_id and (idle_at is None or idle_at == buf.last_activity):
+                    self._stream_bufs.pop(key)
+                    if buf.card_id:
+                        await asyncio.to_thread(self._finish_card_sync, buf, True)
+                    if idle_at is None:
+                        await self._finish_reactions(key)
+                return
+
+            if (
+                self.config.compact_progress and self.supports_streaming
+                and msg.metadata.get("message_id")
+            ):
                 stream_key = self._stream_key(msg.chat_id, msg.metadata)
                 if progress_event:
                     if msg.content.strip() and not msg.media and not msg.buttons:
                         buf = self._stream_bufs.setdefault(stream_key, _FeishuStreamBuf())
-                        content = (
-                            self._format_tool_hint_delta(msg.content.strip()) if progress_event.tool_hint else msg.content
-                        )
+                        content = msg.content
+                        if progress_event.tool_hint:
+                            content = self._format_tool_hint_delta(content.strip())
                         buf.add_progress(content)
                         await self.send_delta(msg.chat_id, "", metadata=msg.metadata)
                         return
                     if not msg.media and not msg.buttons:
                         return
                 buf = self._stream_bufs.get(stream_key)
-                if not progress_event and buf and buf.progress and not msg.media and not msg.buttons and msg.content.strip():
+                if msg.event is None and buf and buf.progress and not (msg.media or msg.buttons):
                     buf.text = msg.content
                     await self.send_delta(msg.chat_id, "", metadata=msg.metadata, stream_end=True)
-                    msg.confirm_sent()
                     return
 
             if progress_event and progress_event.tool_hint:

@@ -63,6 +63,9 @@
           "false": "オフ"
         }
       },
+      "compactProgress": {
+        "label": "進捗を折りたたむ"
+      },
       "streaming": {
         "label": "ストリーミング",
         "choices": {

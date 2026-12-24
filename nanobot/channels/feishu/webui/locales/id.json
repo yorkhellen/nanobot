@@ -63,6 +63,9 @@
           "false": "Mati"
         }
       },
+      "compactProgress": {
+        "label": "Tampilan progres ringkas"
+      },
       "streaming": {
         "label": "Streaming",
         "choices": {

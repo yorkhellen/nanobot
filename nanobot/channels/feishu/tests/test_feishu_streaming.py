@@ -10,8 +10,10 @@ import pytest
 pytest.importorskip("lark_oapi")
 
 from nanobot.bus.events import OutboundMessage
-from nanobot.bus.outbound_events import ProgressEvent, outbound_message_for_event
+from nanobot.bus.outbound_events import ProgressEvent, TurnEndEvent, outbound_message_for_event
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import RuntimeEventPublisher, TurnCompleted
+from nanobot.channels.feishu.manifest import SETUP_SPEC
 from nanobot.channels.feishu.runtime import FeishuChannel, FeishuConfig, _FeishuStreamBuf
 from nanobot.channels.manager import ChannelManager
 from nanobot.config.live_settings import SettingsStore
@@ -70,6 +72,264 @@ class TestFeishuStreamingConfig:
         assert FeishuConfig().streaming is True
         assert _make_channel(streaming=True).supports_streaming is True
         assert _make_channel(streaming=False).supports_streaming is False
+
+    def test_compact_progress_is_opt_in_and_editable(self):
+        field = SETUP_SPEC.fields["compactProgress"]
+        assert field.kind == "bool" and field.writable
+        assert field.default is FeishuConfig().compact_progress is False
+        assert FeishuConfig.model_validate({"compactProgress": True}).compact_progress
+
+
+@pytest.fixture
+def compact_channel():
+    channel = _make_channel()
+    channel.config.compact_progress = True
+    client = channel._client
+    client.cardkit.v1.card.create.return_value = _mock_create_card_response()
+    client.im.v1.message.create.return_value = _mock_send_response()
+    client.cardkit.v1.card.update.return_value = _mock_content_response(True)
+    client.cardkit.v1.card.settings.return_value = _mock_content_response(True)
+    client.cardkit.v1.card_element.content.return_value = _mock_content_response(True)
+    client.cardkit.v1.card_element.patch.return_value = _mock_content_response(True)
+    return channel
+
+
+async def _progress(channel, chat, meta, text):
+    await channel.send(OutboundMessage(
+        channel="feishu", chat_id=chat, metadata=meta, content=text,
+        event=ProgressEvent(content=text, tool_hint=True),
+    ))
+
+
+async def _complete_turn(channel, chat, meta):
+    unsubscribe = channel.bus.subscribe(channel._turn_completed, TurnCompleted)
+    try:
+        await RuntimeEventPublisher(channel.bus).turn_completed(
+            channel=channel.name, chat_id=chat, session_key=f"{channel.name}:{chat}", metadata=meta,
+        )
+        event = channel.bus.outbound.get_nowait()
+        await ChannelManager._send_once(channel, event)
+        await ChannelManager._send_once(channel, event)
+    finally:
+        unsubscribe()
+
+
+@pytest.mark.asyncio
+async def test_compact_start_queues_turn_end_behind_pending_progress(compact_channel, monkeypatch):
+    channel = compact_channel
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    publisher = RuntimeEventPublisher(channel.bus)
+    sdk = MagicMock()
+    builder = sdk.Client.builder.return_value
+    for method in ("app_id", "app_secret", "domain", "log_level"):
+        getattr(builder, method).return_value = builder
+    builder.build.return_value = channel._client
+    monkeypatch.setattr("nanobot.channels.feishu.runtime._load_lark_runtime",
+                        lambda: (sdk, "feishu", "lark"))
+    monkeypatch.setattr("nanobot.channels.feishu.runtime.sync_saved_feishu_identity_boundary",
+                        lambda **_: False)
+    monkeypatch.setattr(channel, "_fetch_bot_open_id", lambda: "ou_bot")
+
+    async def completed(name):
+        await publisher.turn_completed(channel=name, chat_id=chat, session_key=name, metadata=meta)
+
+    async def start_client(*_):
+        await channel.bus.publish_event(
+            ProgressEvent(content="checking", tool_hint=True), channel=channel.name,
+            chat_id=chat, metadata=meta,
+        )
+        await completed("feishu.other")
+        await completed(channel.name)
+        channel._running = False
+
+    channel._ws_runner = MagicMock(start_client=AsyncMock(side_effect=start_client))
+    await channel.start()
+    await completed(channel.name)
+    progress = channel.bus.outbound.get_nowait()
+    end = channel.bus.outbound.get_nowait()
+    assert isinstance(progress.event, ProgressEvent) and isinstance(end.event, TurnEndEvent)
+    assert channel.bus.outbound.empty()
+    await ChannelManager._send_once(channel, progress)
+    await ChannelManager._send_once(channel, end)
+    channel._client.cardkit.v1.card.settings.assert_called_once()
+    assert not channel._stream_bufs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["media", "buttons", "suppressed"])
+async def test_compact_completion_closes_progress_after_separate_reply(
+    compact_channel, tmp_path, kind,
+):
+    channel = compact_channel
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    channel.config.done_emoji = "DONE"
+    channel._add_reaction = AsyncMock()
+    await _progress(channel, chat, meta, "checking")
+    if kind != "suppressed":
+        file = tmp_path / "report.txt"
+        file.write_text("report")
+        with patch.object(channel, "_upload_file_sync", return_value="file_key"):
+            await channel.send(OutboundMessage(
+                channel="feishu", chat_id=chat, metadata=meta, content="delivered",
+                media=[str(file)] if kind == "media" else [],
+                buttons=[["next"]] if kind == "buttons" else [],
+            ))
+    api = channel._client.cardkit.v1
+    api.card.settings.assert_not_called()
+    messages = channel._client.im.v1.message.create.call_count
+    assert messages == {"suppressed": 1, "buttons": 2, "media": 3}[kind]
+    await _complete_turn(channel, chat, meta)
+    assert not channel._stream_bufs
+    assert api.card.settings.call_count == 1
+    config = json.loads(api.card.settings.call_args.args[0].body.settings)["config"]
+    assert config["streaming_mode"] is False
+    assert all(
+        call.args[0].element_id != "streaming_md" for call in api.card_element.content.call_args_list
+    )
+    channel._add_reaction.assert_awaited_once_with("om_user", "DONE")
+    assert channel._client.im.v1.message.create.call_count == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_compact_attachment_before_answer_keeps_the_original_card(
+    compact_channel, tmp_path, streamed,
+):
+    channel = compact_channel
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    channel.config.done_emoji = "DONE"
+    channel._add_reaction = AsyncMock()
+    await _progress(channel, chat, meta, "checking")
+    report = tmp_path / "report.txt"
+    report.write_text("report")
+    with patch.object(channel, "_upload_file_sync", return_value="file_key"):
+        await channel.send(OutboundMessage(
+            channel="feishu", chat_id=chat, metadata=meta, content="", media=[str(report)],
+        ))
+    api = channel._client.cardkit.v1
+    if streamed:
+        await channel.send_delta(chat, "final", meta)
+        await channel.send_delta(chat, "", meta, stream_end=True)
+    else:
+        await channel.send_delta(chat, "", meta, stream_end=True)
+        await channel.send(OutboundMessage(
+            channel="feishu", chat_id=chat, metadata=meta, content="final",
+        ))
+    await _complete_turn(channel, chat, meta)
+    assert not channel._stream_bufs
+    assert api.card_element.content.call_args.args[0].body.content == "final"
+    api.card.create.assert_called_once()
+    api.card.settings.assert_called_once()
+    messages = channel._client.im.v1.message.create.call_args_list
+    assert [call.args[0].body.msg_type for call in messages] == ["interactive", "file"]
+    channel._add_reaction.assert_awaited_once_with("om_user", "DONE")
+
+
+@pytest.mark.asyncio
+async def test_compact_quiet_completion_flushes_a_throttled_intermediate_answer(compact_channel):
+    channel = compact_channel
+    channel._STREAM_EDIT_INTERVAL = float("inf")
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    await channel.send_delta(chat, "first <step>", meta)
+    await channel.send_delta(chat, "", meta, resuming=True, stream_end=True)
+    await _complete_turn(channel, chat, meta)
+    api = channel._client.cardkit.v1
+    body = json.loads(api.card.update.call_args.args[0].body.card.data)["body"]
+    assert not body["elements"][0]["expanded"] and not body["elements"][-1]["content"]
+    updates = [call.args[0] for call in api.card_element.content.call_args_list]
+    assert updates[-1].element_id == "progress_text"
+    assert "first &lt;step&gt;" in updates[-1].body.content
+    api.card.settings.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_compact_idle_cleanup_ignores_a_turn_that_resumed(compact_channel):
+    channel = compact_channel
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    await _progress(channel, chat, meta, "checking")
+    buf = channel._stream_bufs["om_user"]
+    buf.last_activity -= 7200
+    await channel._expire_idle_streams()
+    stale = channel.bus.outbound.get_nowait()
+    await _progress(channel, chat, meta, "resumed")
+    await ChannelManager._send_once(channel, stale)
+    assert channel._stream_bufs["om_user"] is buf
+    await channel._expire_idle_streams()
+    assert channel.bus.outbound.empty()
+    buf.last_activity -= 7200
+    await channel._expire_idle_streams()
+    await ChannelManager._send_once(channel, channel.bus.outbound.get_nowait())
+    assert not channel._stream_bufs
+    channel._client.cardkit.v1.card.settings.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_compact_progress_tail_escapes_text_and_publishes_after_truncation(compact_channel):
+    channel = compact_channel
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    await channel.send_delta(chat, "first <step> & more", meta)
+    await channel.send_delta(chat, "", meta, resuming=True, stream_end=True)
+    buf = channel._stream_bufs["om_user"]
+    assert "&lt;step&gt; &amp; more" in buf.progress_text()
+    channel._STREAM_EDIT_INTERVAL = 0
+    for index in range(70):
+        await _progress(channel, chat, meta, f"{index} " + "测" * 600)
+    await _progress(channel, chat, meta, "last")
+    await _progress(channel, chat, meta, "last")
+    api = channel._client.cardkit.v1
+    details = [
+        call.args[0].body.content for call in api.card_element.content.call_args_list
+        if call.args[0].element_id == "progress_text"
+    ]
+    assert "省略" in details[-1] and "× 2" in details[-1] and "last" in details[-1]
+    assert len(details[-1].encode()) <= 8192
+    assert "first" not in details[-1] and len(buf.progress) < 70
+    await channel.send(OutboundMessage(
+        channel="feishu", chat_id=chat, metadata=meta, content="final",
+    ))
+    await _complete_turn(channel, chat, meta)
+    methods = {"card.update", "card.settings", "card_element.content", "card_element.patch"}
+    updates = [call.args[0].body.sequence for call in api.mock_calls if call[0] in methods]
+    assert updates == sorted(set(updates))
+    assert api.card_element.content.call_args.args[0].body.content == "final"
+    assert channel._client.im.v1.message.create.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_compact_whitespace_and_failed_close_update_the_original_card(compact_channel):
+    channel = compact_channel
+    channel.config.domain = "lark"
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    await _progress(channel, chat, meta, "checking")
+    api = channel._client.cardkit.v1
+    api.card.settings.return_value = _mock_content_response(False)
+    await channel.send_delta(chat, "  \n ", meta, stream_end=True)
+    final = api.card_element.content.call_args.args[0].body.content
+    assert final == "No answer to display."
+    assert api.card.settings.call_count == 2
+    snapshot = json.loads(api.card.update.call_args.args[0].body.card.data)
+    assert snapshot["config"]["streaming_mode"] is False
+    assert snapshot["body"]["elements"][0]["expanded"] is False
+    assert snapshot["body"]["elements"][-1]["content"] == final
+    assert channel._client.im.v1.message.create.call_count == 1
+    assert not channel._stream_bufs
+
+
+@pytest.mark.asyncio
+async def test_compact_exhausted_close_does_not_resend_a_delivered_answer(compact_channel):
+    channel = compact_channel
+    chat, meta = "oc_chat1", {"message_id": "om_user"}
+    await _progress(channel, chat, meta, "checking")
+    api = channel._client.cardkit.v1
+    api.card.settings.return_value = _mock_content_response(False)
+    api.card.update.return_value = _mock_content_response(False)
+    await channel.send_delta(chat, "final", meta, stream_end=True)
+    await _complete_turn(channel, chat, meta)
+    assert api.card.settings.call_count == 2
+    api.card.update.assert_called_once()
+    assert api.card_element.content.call_args.args[0].body.content == "final"
+    channel._client.im.v1.message.create.assert_called_once()
+    assert not channel._stream_bufs
 
 
 class TestCreateStreamingCard:

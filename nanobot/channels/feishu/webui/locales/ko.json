@@ -63,6 +63,9 @@
           "false": "끄기"
         }
       },
+      "compactProgress": {
+        "label": "진행 상황 접기"
+      },
       "streaming": {
         "label": "스트리밍",
         "choices": {

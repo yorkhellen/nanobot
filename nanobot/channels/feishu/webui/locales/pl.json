@@ -63,6 +63,9 @@
           "false": "Wyłączone"
         }
       },
+      "compactProgress": {
+        "label": "Kompaktowy widok postępu"
+      },
       "streaming": {
         "label": "Przesyłanie strumieniowe",
         "choices": {

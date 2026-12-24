@@ -64,6 +64,9 @@
           "false": "關閉"
         }
       },
+      "compactProgress": {
+        "label": "摺疊進度"
+      },
       "streaming": {
         "label": "串流輸出",
         "choices": {

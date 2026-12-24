@@ -63,6 +63,9 @@
           "false": "Désactivé"
         }
       },
+      "compactProgress": {
+        "label": "Vue compacte de la progression"
+      },
       "streaming": {
         "label": "Diffusion en continu",
         "choices": {

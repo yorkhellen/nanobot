@@ -63,6 +63,9 @@
           "false": "Izslēgts"
         }
       },
+      "compactProgress": {
+        "label": "Kompakts progresa skats"
+      },
       "streaming": {
         "label": "Straumēšana",
         "choices": {

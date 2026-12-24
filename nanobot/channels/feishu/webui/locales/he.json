@@ -63,6 +63,9 @@
           "false": "כבוי"
         }
       },
+      "compactProgress": {
+        "label": "תצוגת התקדמות קומפקטית"
+      },
       "streaming": {
         "label": "הזרמה",
         "choices": {
