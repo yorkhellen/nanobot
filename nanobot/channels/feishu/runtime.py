@@ -12,7 +12,7 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -887,10 +887,39 @@ def _qr_register_inner(
 
 
 _STREAM_ELEMENT_ID = "streaming_md"
+_PROGRESS_PANEL_ID = "progress_panel"
+_PROGRESS_TEXT_ID = "progress_text"
 _NEW_SESSION_DIVIDER_CONTENT = json.dumps({
     "type": "divider",
     "params": {"divider_text": {"text": "New session started."}},
 })
+
+
+def _muted_progress_text(text: str) -> str:
+    return f"<font color=grey>{text}</font>"
+
+
+def _progress_panel(title: str, elements: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "tag": "collapsible_panel",
+        "expanded": False,
+        "header": {
+            "title": {"tag": "markdown", "content": _muted_progress_text(title)},
+            "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey"},
+            "icon_position": "follow_text",
+        },
+        "elements": elements,
+    }
+
+
+def _stream_card_body(progress_panel: dict[str, Any] | None = None) -> dict[str, Any]:
+    answer = {"tag": "markdown", "content": "", "element_id": _STREAM_ELEMENT_ID}
+    if progress_panel is None:
+        return {"elements": [answer]}
+    return {
+        "vertical_spacing": "4px",
+        "elements": [progress_panel, {"tag": "hr", "margin": "2px 0"}, answer],
+    }
 
 
 @dataclass
@@ -900,6 +929,43 @@ class _FeishuStreamBuf:
     # CardKit requires strictly increasing sequence numbers across both text and settings updates.
     sequence: int = 0
     last_edit: float = 0.0
+    progress_started: float | None = None
+    progress: list[str] = field(default_factory=list)
+    progress_layout: bool = False
+    progress_title: str = ""
+    progress_sent: int = 0
+    tool_activity: bool = False
+
+    def add_progress(self, content: str) -> None:
+        if self.progress_started is None:
+            self.progress_started = time.monotonic()
+        self.progress.append(content)
+        self.tool_activity = True
+
+    def elapsed(self) -> str:
+        seconds = max(0, int(time.monotonic() - self.progress_started)) if self.progress_started is not None else 0
+        minutes, seconds = divmod(seconds, 60)
+        return f"{minutes} 分 {seconds} 秒" if minutes else f"{seconds} 秒"
+
+    def live_text(self) -> str:
+        if not self.progress:
+            return self.text
+        elapsed = f"已处理 {self.elapsed()}" if self.tool_activity else f"用时 {self.elapsed()}"
+        activity = f"{_muted_progress_text(elapsed)}  \n{self.progress_text()}"
+        return f"{activity}\n\n<hr>\n\n{self.text}" if self.text else activity
+
+    def progress_text(self) -> str:
+        return "  \n".join(_muted_progress_text(content) for content in self.progress)
+
+    def answer_text(self) -> str:
+        return re.sub(r"\A(?:[ \t]*\r?\n)+", "", self.text) if self.text.strip() else ""
+
+    def panel(self) -> dict[str, Any]:
+        detail = {
+            "tag": "markdown", "element_id": _PROGRESS_TEXT_ID, "text_size": "notation",
+            "margin": "0 0 0 16px", "content": "",
+        }
+        return {**_progress_panel("处理中", [detail]), "element_id": _PROGRESS_PANEL_ID}
 
 
 class FeishuChannel(BaseChannel):
@@ -1920,15 +1986,14 @@ class FeishuChannel(BaseChannel):
         reply_message_id: str | None = None,
         *,
         reply_in_thread: bool = False,
+        progress_panel: dict[str, Any] | None = None,
     ) -> str | None:
         from lark_oapi.api.cardkit.v1 import CreateCardRequest, CreateCardRequestBody
 
         card_json = {
             "schema": "2.0",
             "config": {"wide_screen_mode": True, "update_multi": True, "streaming_mode": True},
-            "body": {
-                "elements": [{"tag": "markdown", "content": "", "element_id": _STREAM_ELEMENT_ID}]
-            },
+            "body": _stream_card_body(progress_panel),
         }
         try:
             request = (
@@ -1971,7 +2036,9 @@ class FeishuChannel(BaseChannel):
             self.logger.warning("Error creating streaming card: {}", e)
             return None
 
-    def _stream_update_text_sync(self, card_id: str, content: str, sequence: int) -> bool:
+    def _stream_update_text_sync(
+        self, card_id: str, content: str, sequence: int, element_id: str = _STREAM_ELEMENT_ID,
+    ) -> bool:
         from lark_oapi.api.cardkit.v1 import (
             ContentCardElementRequest,
             ContentCardElementRequestBody,
@@ -1981,7 +2048,7 @@ class FeishuChannel(BaseChannel):
             request = (
                 ContentCardElementRequest.builder()
                 .card_id(card_id)
-                .element_id(_STREAM_ELEMENT_ID)
+                .element_id(element_id)
                 .request_body(
                     ContentCardElementRequestBody.builder()
                     .content(content)
@@ -2045,14 +2112,72 @@ class FeishuChannel(BaseChannel):
         card_id: str,
         content: str,
         sequence: int,
+        element_id: str = _STREAM_ELEMENT_ID,
     ) -> tuple[bool, int]:
-        if self._stream_update_text_sync(card_id, content, sequence):
+        if self._stream_update_text_sync(card_id, content, sequence, element_id):
             return True, sequence
         sequence += 1
         if not self._set_streaming_mode_sync(card_id, True, sequence):
             return False, sequence
         sequence += 1
-        return self._stream_update_text_sync(card_id, content, sequence), sequence
+        return self._stream_update_text_sync(card_id, content, sequence, element_id), sequence
+
+    def _install_progress_layout_sync(self, buf: _FeishuStreamBuf) -> bool:
+        from lark_oapi.api.cardkit.v1 import Card, UpdateCardRequest, UpdateCardRequestBody
+
+        card_json = {
+            "schema": "2.0",
+            "config": {"wide_screen_mode": True, "update_multi": True, "streaming_mode": True},
+            "body": _stream_card_body(buf.panel()),
+        }
+        buf.sequence += 1
+        request = UpdateCardRequest.builder().card_id(buf.card_id).request_body(
+            UpdateCardRequestBody.builder()
+            .card(Card.builder().type("card_json").data(json.dumps(card_json, ensure_ascii=False)).build())
+            .sequence(buf.sequence)
+            .uuid(str(uuid.uuid4()))
+            .build()
+        ).build()
+        try:
+            response = self._client.cardkit.v1.card.update(request)
+            if response.success():
+                return True
+            self.logger.warning("Failed to add Feishu progress panel: code={}, msg={}", response.code, response.msg)
+        except Exception as exc:
+            self.logger.warning("Failed to add Feishu progress panel: {}", exc)
+        return False
+
+    def _update_progress_title_sync(self, buf: _FeishuStreamBuf, title: str) -> None:
+        from lark_oapi.api.cardkit.v1 import PatchCardElementRequest, PatchCardElementRequestBody
+
+        if title == buf.progress_title:
+            return
+        buf.sequence += 1
+        header = _progress_panel(title, [])["header"]
+        request = PatchCardElementRequest.builder().card_id(buf.card_id).element_id(_PROGRESS_PANEL_ID).request_body(
+            PatchCardElementRequestBody.builder()
+            .partial_element(json.dumps({"header": header}, ensure_ascii=False))
+            .sequence(buf.sequence)
+            .uuid(str(uuid.uuid4()))
+            .build()
+        ).build()
+        try:
+            response = self._client.cardkit.v1.card_element.patch(request)
+            if response.success():
+                buf.progress_title = title
+            else:
+                self.logger.warning("Failed to update Feishu progress title: code={}", response.code)
+        except Exception as exc:
+            self.logger.warning("Failed to update Feishu progress title: {}", exc)
+
+    def _update_progress_sync(self, buf: _FeishuStreamBuf) -> bool:
+        ok, buf.sequence = self._stream_update_text_with_reopen_sync(
+            buf.card_id, buf.progress_text(), buf.sequence + 1, _PROGRESS_TEXT_ID,
+        )
+        if ok:
+            buf.progress_sent = len(buf.progress)
+        self._update_progress_title_sync(buf, f"已处理 {buf.elapsed()}")
+        return ok
 
     async def send_delta(
         self,
@@ -2072,6 +2197,17 @@ class FeishuChannel(BaseChannel):
         loop = asyncio.get_running_loop()
         rid_type = "chat_id" if chat_id.startswith("oc_") else "open_id"
 
+        compact = self.config.compact_progress and bool(meta.get("message_id"))
+        if stream_end and resuming and compact and not merge_next:
+            buf = self._stream_bufs.get(stream_key)
+            content = (buf.text if buf else "") + delta
+            if content.strip():
+                if buf is None:
+                    buf = self._stream_bufs.setdefault(stream_key, _FeishuStreamBuf())
+                buf.add_progress(content)
+                buf.text = ""
+                await self.send_delta(chat_id, "", metadata=meta)
+            return
         if stream_end and merge_next:
             if not delta:
                 return
@@ -2086,15 +2222,23 @@ class FeishuChannel(BaseChannel):
                     await self._add_reaction(message_id, self.config.done_emoji)
 
             buf = self._stream_bufs.pop(stream_key, None)
-            if not buf or not buf.text:
+            if compact and buf and delta:
+                buf.text += delta
+            if not buf or (not buf.text and not buf.card_id):
                 return
+            buf.tool_activity = False
             if buf.card_id:
+                if buf.progress_layout:
+                    if buf.progress_sent != len(buf.progress):
+                        await loop.run_in_executor(None, self._update_progress_sync, buf)
+                    await loop.run_in_executor(None, self._update_progress_title_sync, buf, f"用时 {buf.elapsed()}")
                 buf.sequence += 1
                 ok, buf.sequence = await loop.run_in_executor(
                     None,
                     self._stream_update_text_with_reopen_sync,
                     buf.card_id,
-                    buf.text,
+                    (buf.answer_text() if buf.progress_layout else buf.live_text())
+                    if buf.text else "本轮没有可显示的答复。",
                     buf.sequence,
                 )
                 if ok:
@@ -2107,7 +2251,7 @@ class FeishuChannel(BaseChannel):
                     )
                     if not closed:
                         buf.sequence += 1
-                        await loop.run_in_executor(
+                        closed = await loop.run_in_executor(
                             None,
                             self._close_streaming_mode_sync,
                             buf.card_id,
@@ -2126,7 +2270,7 @@ class FeishuChannel(BaseChannel):
                     buf.card_id,
                 )
             for chunk in self._split_elements_by_table_limit(
-                self._build_card_elements(buf.text)
+                self._build_card_elements(buf.live_text())
             ):
                 card = json.dumps(
                     {"config": {"wide_screen_mode": True}, "elements": chunk},
@@ -2154,7 +2298,11 @@ class FeishuChannel(BaseChannel):
             buf = _FeishuStreamBuf()
             self._stream_bufs[stream_key] = buf
         buf.text += delta
-        if not buf.text.strip():
+        starting_answer = bool(delta.strip() and buf.tool_activity)
+        if starting_answer:
+            buf.tool_activity = False
+        content = buf.live_text()
+        if not content.strip():
             return
 
         now = time.monotonic()
@@ -2168,13 +2316,24 @@ class FeishuChannel(BaseChannel):
                     chat_id,
                     reply_msg_id,
                     reply_in_thread=use_reply_in_thread,
+                    progress_panel=buf.panel() if buf.progress else None,
                 ),
             )
             if card_id:
+                if buf.progress:
+                    buf.card_id = card_id
+                    buf.progress_layout = True
+                    await loop.run_in_executor(None, self._update_progress_sync, buf)
+                    buf.last_edit = now
+                    return
                 ok, sequence = await loop.run_in_executor(
-                    None, self._stream_update_text_with_reopen_sync, card_id, buf.text, 1
+                    None, self._stream_update_text_with_reopen_sync, card_id, content, 1
                 )
                 if ok:
+                    buf.card_id = card_id
+                    buf.sequence = sequence
+                    buf.last_edit = now
+                elif compact:
                     buf.card_id = card_id
                     buf.sequence = sequence
                     buf.last_edit = now
@@ -2182,17 +2341,26 @@ class FeishuChannel(BaseChannel):
                     await loop.run_in_executor(
                         None, self._close_streaming_mode_sync, card_id, sequence + 1
                     )
-        elif (now - buf.last_edit) >= self._STREAM_EDIT_INTERVAL:
+        elif starting_answer or (now - buf.last_edit) >= self._STREAM_EDIT_INTERVAL:
+            if buf.progress and not buf.progress_layout:
+                buf.progress_layout = await loop.run_in_executor(None, self._install_progress_layout_sync, buf)
+            if buf.progress_layout:
+                if buf.progress_sent != len(buf.progress):
+                    await loop.run_in_executor(None, self._update_progress_sync, buf)
+                if not delta or not buf.text.strip():
+                    buf.last_edit = now
+                    return
+                content = buf.answer_text()
             ok, buf.sequence = await loop.run_in_executor(
                 None,
                 self._stream_update_text_with_reopen_sync,
                 buf.card_id,
-                buf.text,
+                content,
                 buf.sequence + 1,
             )
             if ok:
                 buf.last_edit = now
-            else:
+            elif not compact:
                 buf.sequence += 1
                 await loop.run_in_executor(
                     None,
@@ -2215,6 +2383,26 @@ class FeishuChannel(BaseChannel):
             loop = asyncio.get_running_loop()
 
             progress_event = msg.event if isinstance(msg.event, ProgressEvent) else None
+
+            if self.config.compact_progress and self.supports_streaming and msg.metadata.get("message_id"):
+                stream_key = self._stream_key(msg.chat_id, msg.metadata)
+                if progress_event:
+                    if msg.content.strip() and not msg.media and not msg.buttons:
+                        buf = self._stream_bufs.setdefault(stream_key, _FeishuStreamBuf())
+                        content = (
+                            self._format_tool_hint_delta(msg.content.strip()) if progress_event.tool_hint else msg.content
+                        )
+                        buf.add_progress(content)
+                        await self.send_delta(msg.chat_id, "", metadata=msg.metadata)
+                        return
+                    if not msg.media and not msg.buttons:
+                        return
+                buf = self._stream_bufs.get(stream_key)
+                if not progress_event and buf and buf.progress and not msg.media and not msg.buttons and msg.content.strip():
+                    buf.text = msg.content
+                    await self.send_delta(msg.chat_id, "", metadata=msg.metadata, stream_end=True)
+                    msg.confirm_sent()
+                    return
 
             if progress_event and progress_event.tool_hint:
                 hint = (msg.content or "").strip()

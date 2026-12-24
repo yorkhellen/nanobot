@@ -23,6 +23,7 @@ class FeishuConfig(Base):
     group_policy: Literal["open", "mention"] = "mention"
     reply_to_message: bool = False
     streaming: bool = True
+    compact_progress: bool = False
     domain: Literal["feishu", "lark"] = "feishu"
     topic_isolation: bool = True
 
