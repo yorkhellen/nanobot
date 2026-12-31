@@ -18,6 +18,9 @@ on:
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -39,3 +42,71 @@ jobs:
         with:
           name: nanobot-android-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  maestro-smoke:
+    name: Maestro Android smoke
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NANOBOT_SKIP_WEBUI_BUILD: "1"
+      MAESTRO_CLI_NO_ANALYTICS: "1"
+      MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: nanobot-android-debug-apk
+          path: ${{ runner.temp }}/android-apk
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Install gateway dependencies
+        run: uv sync --no-dev
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Maestro CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --max-time 300 \
+            https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.14.0/maestro.zip \
+            --output maestro.zip
+          echo '8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500  maestro.zip' | sha256sum --check
+          unzip -q maestro.zip
+          echo "$RUNNER_TEMP/maestro/bin" >> "$GITHUB_PATH"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Run P0 smoke on Android 35
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          MAESTRO_ARTIFACTS: ${{ runner.temp }}/nanobot-maestro
+        with:
+          api-level: 35
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          emulator-boot-timeout: 300
+          enable-hw-keyboard: true
+          script: bash android/maestro/run-ci.sh "$RUNNER_TEMP/android-apk/app-debug.apk"
+      - name: Upload Maestro reports and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanobot-android-maestro
+          path: ${{ runner.temp }}/nanobot-maestro
+          include-hidden-files: true
+          retention-days: 7

@@ -1,0 +1,34 @@
+appId: ai.nanobot.android
+name: Connect to a gateway and finish a chat reply
+tags:
+  - smoke
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible: "^Connect to nanobot$"
+    timeout: 30000
+- tapOn: "^Manual$"
+- tapOn: "^Gateway URL$"
+- inputText: "${GATEWAY_URL}"
+- tapOn: "^WebUI password$"
+- inputText: "${GATEWAY_PASSWORD}"
+- hideKeyboard
+- scrollUntilVisible:
+    element:
+      text: "^Connect$"
+    direction: DOWN
+- tapOn: "^Connect$"
+- extendedWaitUntil:
+    visible: "^Message input$"
+    timeout: 30000
+- tapOn: "^Message input$"
+- inputText: "Maestro smoke ping"
+- tapOn: "^Send message$"
+- extendedWaitUntil:
+    visible: "^Maestro smoke reply$"
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible: "^Stop response$"
+    timeout: 10000
+- assertVisible: "^Maestro smoke ping$"
